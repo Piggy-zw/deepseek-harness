@@ -100,9 +100,9 @@ async function occupied(path: string): Promise<boolean> {
  */
 async function tightenModes(dir: string): Promise<void> {
   await chmod(dir, 0o700)
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const target = join(dir, entry.name)
-    if (entry.isDirectory()) {
+  for (const name of await readdir(dir)) {
+    const target = join(dir, name)
+    if ((await stat(target)).isDirectory()) {
       await tightenModes(target)
     } else {
       /* v8 ignore next -- Windows exposes no POSIX owner-execute bit; the POSIX lane covers both file modes. */

@@ -258,6 +258,19 @@ async function compositionProblem(path: string, harnessBase: string): Promise<st
  * @param path - absolute path to test.
  * @returns true when the path resolves to a file.
  */
+/**
+ * Whether path names an existing directory.
+ * @param path - absolute path to test.
+ * @returns true when the path resolves to a directory.
+ */
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 async function isFile(path: string): Promise<boolean> {
   try {
     return (await stat(path)).isFile()
@@ -288,17 +301,17 @@ async function isFile(path: string): Promise<boolean> {
  */
 export async function scanRoot(root: PresetRoot, harnessBase: string): Promise<AgentPreset[]> {
   const dir = resolve(expandHomePath(root.path))
-  let children
+  let children: string[]
   try {
-    children = await readdir(dir, { withFileTypes: true })
+    children = await readdir(dir)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw new Error(`agent-presets: cannot read preset root ${dir}: ${String(error)}`, { cause: error })
   }
   const found: AgentPreset[] = []
   for (const child of children) {
-    if (!child.isDirectory() || !PRESET_ID.test(child.name)) continue
-    const directory = join(dir, child.name)
+    const directory = join(dir, child)
+    if (!(await isDirectory(directory)) || !PRESET_ID.test(child)) continue
     const path = join(directory, COMPOSITION_FILE)
     const broken = await isFile(path)
       ? await compositionProblem(path, harnessBase)
@@ -307,7 +320,7 @@ export async function scanRoot(root: PresetRoot, harnessBase: string): Promise<A
     // still mounts, it just shows its id.
     const metadata = await readPresetMetadata(directory)
     found.push({
-      id: child.name, trust: root.trust, path, ...metadata,
+      id: child, trust: root.trust, path, ...metadata,
       ...broken === undefined ? {} : { broken },
     })
   }

@@ -177,7 +177,7 @@ const PROFILE_PATCH_TEMPLATE = `# Your patch layer for this dsh profile, applied
 // The hoisted linker gives out-of-tree plugins a flat node_modules whose
 // missing peers (cordis and friends) fall through to the healed
 // profiles/node_modules installation fallback, so every plugin shares the
-// installation's single cordis instance instead of a duplicate. pnpm ≥10
+// installation's single cordis instance instead of a duplicate. pnpm ?10
 // reads its settings from pnpm-workspace.yaml, not .npmrc.
 const PROFILE_PNPM_WORKSPACE = `packages:
   - .
@@ -231,7 +231,7 @@ function ensureSymlink(link: string, target: string): void {
   try {
     stat = lstatSync(link)
   } catch {
-    // Missing link (first run) — created below. Any other lstat failure on a
+    // Missing link (first run) ? created below. Any other lstat failure on a
     // path we just created the parent of would resurface on symlinkSync.
     stat = undefined
   }
@@ -335,12 +335,12 @@ interface ModuleProxyManifest {
   private: true
   type: 'module'
   exports: Record<string, string>
-  dsh: { moduleFallback: { targets: Record<string, string> } }
+  dsh: { moduleFallback: { targets: Record<string, string> }; client?: unknown }
 }
 
 interface ModuleProxyRecord {
   version?: unknown
-  dsh?: { moduleFallback?: { targets?: unknown } }
+  dsh?: { moduleFallback?: { targets?: unknown }; client?: unknown }
 }
 
 /** Return whether the process reads application modules from pkg's virtual filesystem. */
@@ -379,7 +379,7 @@ function packageEntryFromPackage(
 function packageProxySource(
   packageName: string,
   packageDir: string,
-): { version: string; targets: Record<string, string> } {
+): { version: string; targets: Record<string, string>; client?: unknown } {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
     bin?: unknown
     exports?: unknown
@@ -387,6 +387,7 @@ function packageProxySource(
     types?: unknown
     typings?: unknown
     version?: unknown
+    dsh?: { client?: unknown }
   }
   if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
     throw new Error(`dsh: installed package ${packageName} must declare a non-empty version`)
@@ -397,11 +398,19 @@ function packageProxySource(
     const entry = join(packageDir, main ?? 'index')
     try {
       const resolved = createRequire(join(packageDir, 'package.json')).resolve(entry)
-      return { version: manifest.version, targets: { '.': pathToFileURL(resolved).href } }
+      return {
+        version: manifest.version,
+        targets: { '.': pathToFileURL(resolved).href },
+        ...(manifest.dsh?.client === undefined ? {} : { client: manifest.dsh.client }),
+      }
     } catch (error) {
       if (main === undefined
         && (manifest.bin !== undefined || manifest.types !== undefined || manifest.typings !== undefined)) {
-        return { version: manifest.version, targets: {} }
+        return {
+          version: manifest.version,
+          targets: {},
+          ...(manifest.dsh?.client === undefined ? {} : { client: manifest.dsh.client }),
+        }
       }
       throw new Error(`dsh: installed package ${packageName} main entry is missing at ${entry}`, { cause: error })
     }
@@ -422,7 +431,11 @@ function packageProxySource(
     )
     if (target !== undefined) targets[subpath] = target
   }
-  return { version: manifest.version, targets }
+  return {
+    version: manifest.version,
+    targets,
+    ...(manifest.dsh?.client === undefined ? {} : { client: manifest.dsh.client }),
+  }
 }
 
 /**
@@ -436,6 +449,7 @@ function ensureModuleProxy(
   packageName: string,
   version: string,
   targets: Record<string, string>,
+  client?: unknown,
 ): void {
   const proxyExports = Object.fromEntries(
     Object.keys(targets).map((subpath, index) => [subpath, `./entry-${index}.js`]),
@@ -446,7 +460,10 @@ function ensureModuleProxy(
     private: true,
     type: 'module',
     exports: proxyExports,
-    dsh: { moduleFallback: { targets } },
+    dsh: {
+      moduleFallback: { targets },
+      ...(client === undefined ? {} : { client }),
+    },
   }
   let stat
   try {
@@ -465,6 +482,7 @@ function ensureModuleProxy(
     }
     if (existing.version === version
       && JSON.stringify(existing.dsh.moduleFallback.targets) === JSON.stringify(targets)
+      && JSON.stringify(existing.dsh.client) === JSON.stringify(client)
       && Object.keys(targets).every((_, index) => existsSync(join(link, `entry-${index}.js`)))) return
     rmSync(link, { recursive: true })
   }
@@ -481,7 +499,7 @@ function ensureModuleProxy(
 
 type ModuleFallbackEntry =
   | { kind: 'symlink'; packageName: string; packageDir: string }
-  | { kind: 'proxy'; packageName: string; version: string; targets: Record<string, string> }
+  | { kind: 'proxy'; packageName: string; version: string; targets: Record<string, string>; client?: unknown }
 
 /** Read one package manifest used while traversing a module-fallback dependency graph. */
 function readModuleFallbackManifest(anchor: string): ProfileManifest {
@@ -526,7 +544,13 @@ function resolveModuleFallbackEntries(
       const source = packageProxySource(packageName, packageDir)
       return Object.keys(source.targets).length === 0
         ? []
-        : [{ kind: 'proxy' as const, packageName, version: source.version, targets: source.targets }]
+        : [{
+            kind: 'proxy' as const,
+            packageName,
+            version: source.version,
+            targets: source.targets,
+            ...(source.client === undefined ? {} : { client: source.client }),
+          }]
     })
   return { entries, packageNames: new Set(links.keys()) }
 }
@@ -543,6 +567,7 @@ function moduleFallbackEntryCurrent(modulesDir: string, entry: ModuleFallbackEnt
     const existing = readModuleProxyRecord(link)
     return existing?.version === entry.version
       && JSON.stringify(existing.dsh?.moduleFallback?.targets) === JSON.stringify(entry.targets)
+      && JSON.stringify(existing.dsh?.client) === JSON.stringify(entry.client)
       && Object.keys(entry.targets).every((_, index) => existsSync(join(link, `entry-${index}.js`)))
   } catch {
     return false
@@ -597,7 +622,7 @@ function healProfilesModuleFallbackLocked(entries: readonly ModuleFallbackEntry[
     const link = join(modulesDir, entry.packageName)
     mkdirSync(dirname(link), { recursive: true })
     if (entry.kind === 'proxy') {
-      ensureModuleProxy(link, entry.packageName, entry.version, entry.targets)
+      ensureModuleProxy(link, entry.packageName, entry.version, entry.targets, entry.client)
     } else {
       ensureSymlink(link, entry.packageDir)
     }
@@ -791,7 +816,7 @@ export function resolveBundleDir(
 /**
  * Load a profile: resolve every `dsh.profile.bundles` entry to its patch
  * layer and parse the profile's own patch file. A listed bundle without a
- * `dsh.bundle` manifest fails loud — naming a bundle-less package as a layer
+ * `dsh.bundle` manifest fails loud ? naming a bundle-less package as a layer
  * is a misconfiguration, not "no patches".
  * @param binName - the diagnostic prefix on thrown errors.
  * @param name - the profile name.
@@ -844,7 +869,7 @@ export function loadProfile(
 }
 
 /**
- * Compose patch layers into the effective entry list over an empty root —
+ * Compose patch layers into the effective entry list over an empty root ?
  * the same single `applyEntryPatches` call the boot include makes, so flag
  * derivation and config dumps see exactly what mounts.
  * @param layers - patch lists in application order.

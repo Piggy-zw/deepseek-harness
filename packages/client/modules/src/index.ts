@@ -9,7 +9,7 @@
  * `clientModuleHost` service (the HMR node half's registration/notification
  * face).
  *
- * Scanning is incremental per package — there is no full-rescan code path.
+ * Scanning is incremental per package ? there is no full-rescan code path.
  * Every cordis `internal/plugin` emission (fiber construction/disposal) marks
  * the fiber's entry name dirty; a microtask flush reconciles each dirty name
  * against the live loader entries. The activation pass seeds the same dirty
@@ -233,6 +233,18 @@ function clientExportOf(pkgName: string, exportsField: unknown): string | undefi
   throw new Error(`client-modules: ${pkgName} exports["./client"] must be a string or an object with a string default`)
 }
 
+/** Return the original virtual target retained by a packaged module proxy. */
+function moduleFallbackTargetOf(pkg: Record<string, unknown>, subpath: string): string | undefined {
+  const dsh = pkg.dsh
+  if (dsh === null || typeof dsh !== 'object') return undefined
+  const fallback = (dsh as Record<string, unknown>).moduleFallback
+  if (fallback === null || typeof fallback !== 'object') return undefined
+  const targets = (fallback as Record<string, unknown>).targets
+  if (targets === null || typeof targets !== 'object' || Array.isArray(targets)) return undefined
+  const target = (targets as Record<string, unknown>)[subpath]
+  return typeof target === 'string' && target.startsWith('file:') ? target : undefined
+}
+
 /** sha1 content hash shortened to 12 hex chars (combo / graph / rebuilt-artifact rev). */
 function shortHash(input: string | Buffer): string {
   return createHash('sha1').update(input).digest('hex').slice(0, HASH_REVISION_LENGTH)
@@ -447,7 +459,7 @@ export function orderByModuleGraph(entries: readonly WebBootEntry[]): WebBootEnt
     if (cycleStart !== -1) {
       throw new Error(
         `client-modules: module graph cycle ${[...open.slice(cycleStart), entry.id].join(' -> ')} `
-        + '— a requested package row must precede its consumers, and factory-form CJS cannot deliver partial exports',
+        + '? a requested package row must precede its consumers, and factory-form CJS cannot deliver partial exports',
       )
     }
     open.push(entry.id)
@@ -456,7 +468,7 @@ export function orderByModuleGraph(entries: readonly WebBootEntry[]): WebBootEnt
       if (dependency === entry) {
         throw new Error(
           `client-modules: "${entry.id}" requests module "${name}" that it answers itself `
-          + '— a row must not declare its own package in dsh.client.external',
+          + '? a row must not declare its own package in dsh.client.external',
         )
       }
       if (dependency !== undefined) visit(dependency)
@@ -526,7 +538,7 @@ window.__ModuleLoader__={
 /**
  * The web plugin table service: incremental `dsh.client` scan + wire composition
  * + bundle route + index injection rows. Construction runs the activation scan
- * synchronously — a malformed declaration or missing bundle among the
+ * synchronously ? a malformed declaration or missing bundle among the
  * already-loaded entries aggregates into one loud throw (FAILED fiber; the
  * boot activation audit reports it).
  */
@@ -558,7 +570,7 @@ export class ClientModuleRegistry extends Service {
     super(ctx, 'clientModules')
     // Subscribe before seeding so a fiber arriving mid-activation lands in the
     // same dirty set (Set idempotence makes the overlap harmless). An entry-less
-    // fiber is a child plugin or a manual mount — never a loader row; O(1) drop.
+    // fiber is a child plugin or a manual mount ? never a loader row; O(1) drop.
     ctx.on('internal/plugin', (fiber) => {
       const entryName = fiber.entry?.options.name
       if (entryName === undefined) return
@@ -622,7 +634,7 @@ export class ClientModuleRegistry extends Service {
   }
 
   /**
-   * Re-hash one bundle (the HMR watch's registration hook — the only entry
+   * Re-hash one bundle (the HMR watch's registration hook ? the only entry
    * point through which bundle content changes reach the graph).
    * @param id - entry id (package name).
    * @returns the new rev, or undefined for an unknown id.
@@ -642,7 +654,7 @@ export class ClientModuleRegistry extends Service {
     else record.sourceMap = sourceMap
     this.composed = this.compose()
     for (const notify of this.rebuildListeners) {
-      // Containment: rebuilt() runs inside the HMR watch callback — a
+      // Containment: rebuilt() runs inside the HMR watch callback ? a
       // throwing subscriber must not kill the poll or skip later subscribers.
       try {
         notify(id, rev)
@@ -726,7 +738,7 @@ export class ClientModuleRegistry extends Service {
   private notifyGraphChanged(): void {
     for (const listener of this.graphListeners) {
       // A throwing subscriber must not skip later subscribers (or escape into
-      // whatever triggered the flush — possibly an fs.watchFile callback).
+      // whatever triggered the flush ? possibly an fs.watchFile callback).
       try {
         listener()
       } catch (error) {
@@ -742,12 +754,24 @@ export class ClientModuleRegistry extends Service {
     const located = this.locatePkgJson(loaderName, baseUrl)
     if (located === undefined) {
       // Not a resolvable package root: loader builtins (cordis:include) and
-      // subpath entries (…/gateway) land here — permanently not a client row.
+      // subpath entries (?/gateway) land here ? permanently not a client row.
       this.pkgMeta.set(sourceKey, null)
       return null
     }
-    const { packageName, path: pkgPath } = located
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
+    let { packageName, path: pkgPath } = located
+    let pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
+    // Packaged installation fallbacks are proxy packages on disk. Resolve the
+    // original virtual package manifest so old proxies without dsh.client keep
+    // participating in the browser graph as well.
+    const proxyClientTarget = moduleFallbackTargetOf(pkg, './client')
+    if (proxyClientTarget !== undefined) {
+      const source = this.nearestPackage(proxyClientTarget, packageName)
+      if (source !== undefined && source.path !== pkgPath) {
+        packageName = source.packageName
+        pkgPath = source.path
+        pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
+      }
+    }
     const dsh = pkg.dsh
     const decl = parseDshClient(
       packageName,
@@ -762,7 +786,9 @@ export class ClientModuleRegistry extends Service {
       throw new Error(`client-modules: ${packageName} declares dsh.client but exports no "./client" bundle`)
     }
     const meta: PkgMeta = {
-      clientPath: join(dirname(pkgPath), clientRel),
+      clientPath: proxyClientTarget === undefined
+        ? join(dirname(pkgPath), clientRel)
+        : fileURLToPath(proxyClientTarget),
       ...(decl.inject !== undefined ? { inject: decl.inject } : {}),
       external: decl.external ?? [],
       immediately: decl.immediately === true,
@@ -775,8 +801,8 @@ export class ClientModuleRegistry extends Service {
   /**
    * Locate the manifest of the package the Loader mounts for a row. The row's
    * module location is authoritative: the specifier resolves through the same
-   * Loader resolution that imported the row's host half — including any
-   * active ESM hooks — and the nearest ancestor manifest declaring the name
+   * Loader resolution that imported the row's host half ? including any
+   * active ESM hooks ? and the nearest ancestor manifest declaring the name
    * owns the module. Tree-anchored `require` resolution remains only for
    * runtimes without Node internals.
    * @param loaderName - module specifier of the loader row.

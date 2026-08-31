@@ -286,6 +286,39 @@ describe('client bundle activation', () => {
     expect(service.graph().entries.map(entry => entry.id)).toEqual([packageName])
   })
 
+  it('reads client metadata and bundle bytes from a packaged proxy target', () => {
+    const packageName = '@fixture/proxy-entry'
+    const sourceRoot = join(root!, 'virtual-source', ...packageName.split('/'))
+    const sourceClientPath = join(sourceRoot, 'lib', 'client.js')
+    mkdirSync(dirname(sourceClientPath), { recursive: true })
+    writeFileSync(join(sourceRoot, 'package.json'), JSON.stringify({
+      name: packageName,
+      exports: {
+        './client': './lib/client.js',
+        './package.json': './package.json',
+      },
+      dsh: { client: { platform: 'web', inject: [], immediately: true } },
+    }))
+    writeFileSync(sourceClientPath, 'module.exports = { source: true }\n')
+
+    const proxyRoot = join(root!, 'node_modules', ...packageName.split('/'))
+    const proxyManifestPath = join(proxyRoot, 'package.json')
+    const proxyManifest = JSON.parse(readFileSync(proxyManifestPath, 'utf8')) as Record<string, unknown>
+    proxyManifest.exports = {
+      './client': './entry-client.js',
+      './package.json': './package.json',
+    }
+    proxyManifest.dsh = {
+      moduleFallback: { targets: { './client': pathToFileURL(sourceClientPath).href } },
+    }
+    writeFileSync(proxyManifestPath, JSON.stringify(proxyManifest))
+    writeFileSync(join(proxyRoot, 'entry-client.js'), 'export const proxy = true\n')
+
+    const { service } = construct([packageName])
+
+    expect(service.clientPath(packageName)).toBe(sourceClientPath)
+    expect(service.graph().entries.map(entry => entry.id)).toEqual([packageName])
+  })
   it.each(['relative', 'absolute'] as const)(
     'finds the owning manifest through the %s-path fallback without Node loader internals',
     (kind) => {

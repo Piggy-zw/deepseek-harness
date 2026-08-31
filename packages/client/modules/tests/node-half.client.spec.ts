@@ -1,6 +1,6 @@
 /** Node-half composition diagnostics for package metadata and built client bundles. */
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { SourceMap } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -288,7 +288,8 @@ describe('client bundle activation', () => {
 
   it('reads client metadata and bundle bytes from a packaged proxy target', () => {
     const packageName = '@fixture/proxy-entry'
-    const sourceRoot = join(root!, 'virtual-source', ...packageName.split('/'))
+    root ??= realpathSync(mkdtempSync(join(tmpdir(), 'dsh-client-modules-')))
+    const sourceRoot = join(root, 'virtual-source', ...packageName.split('/'))
     const sourceClientPath = join(sourceRoot, 'lib', 'client.js')
     mkdirSync(dirname(sourceClientPath), { recursive: true })
     writeFileSync(join(sourceRoot, 'package.json'), JSON.stringify({
@@ -314,7 +315,7 @@ describe('client bundle activation', () => {
     writeFileSync(proxyManifestPath, JSON.stringify(proxyManifest))
     writeFileSync(join(proxyRoot, 'entry-client.js'), 'export const proxy = true\n')
 
-    const { service } = construct([packageName])
+    const service = construct([packageName])
 
     expect(service.clientPath(packageName)).toBe(sourceClientPath)
     expect(service.graph().entries.map(entry => entry.id)).toEqual([packageName])
